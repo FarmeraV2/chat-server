@@ -3,6 +3,7 @@ use std::{
     io,
     pin::pin,
     sync::Arc,
+    time::Duration,
 };
 
 use chrono::{DateTime, Utc};
@@ -12,17 +13,24 @@ use futures_util::{
     StreamExt,
 };
 use redis::AsyncCommands;
-use tokio::sync::{
-    mpsc::{self},
-    watch, RwLock,
+use tokio::{
+    sync::{
+        mpsc::{self},
+        watch, RwLock,
+    },
+    time::{interval, sleep},
 };
 use uuid::Uuid;
 
 use crate::{
     errors::chat_error::ChatError,
+    grpc::noti_client::NotificationGrpcClient,
     models::{
         attachment::{MediaContent, SentMedia},
         message::{MessageContent, SentMessage},
+        notification_mapping_impl::NotificationType,
+        notification_models::push::{PushMessage, PushMessageType},
+        MessageType,
     },
     repositories::{conversation_repo::ConversationRepo, message_repo::MessageRepo},
 };
@@ -31,6 +39,8 @@ use super::{
     chat_server_handler::ChatServerHandler, Command, ConnId, ConversationId, SendMsg, UserId,
 };
 
+const INTERVAL: Duration = Duration::from_secs(20);
+
 pub struct ChatServer {
     sessions: Arc<RwLock<HashMap<ConnId, mpsc::UnboundedSender<SendMsg>>>>,
     subscribed_channels: Arc<RwLock<HashMap<String, watch::Sender<bool>>>>,
@@ -38,6 +48,7 @@ pub struct ChatServer {
     redis_pool: Arc<Pool>,
     conversation_repo: Arc<ConversationRepo>,
     message_repo: Arc<MessageRepo>,
+    notification_service_client: NotificationGrpcClient,
     pub cmd_rx: mpsc::UnboundedReceiver<Command>,
 }
 
@@ -47,6 +58,7 @@ impl ChatServer {
         redis_client: Arc<redis::Client>,
         conversation_repo: Arc<ConversationRepo>,
         message_repo: Arc<MessageRepo>,
+        notification_service_client: NotificationGrpcClient,
     ) -> (Self, ChatServerHandler) {
         let sessions = Arc::new(RwLock::new(HashMap::new()));
         let subscribed_channels = Arc::new(RwLock::new(HashMap::new()));
@@ -62,6 +74,7 @@ impl ChatServer {
                 conversation_repo,
                 message_repo,
                 cmd_rx,
+                notification_service_client,
             },
             ChatServerHandler::new(cmd_tx),
         )
@@ -69,6 +82,13 @@ impl ChatServer {
 
     /// worker handles the received messages in the channel's buffer sent by `ChatServerHandler`
     pub async fn run(mut self) -> io::Result<()> {
+        let clone_conversation_repo = self.conversation_repo.clone();
+        let clone_redis_pool = self.redis_pool.clone();
+        tokio::spawn(async move {
+            Self::start_latest_message_cache_interval(clone_conversation_repo, clone_redis_pool)
+                .await;
+        });
+
         while let Some(cmd) = self.cmd_rx.recv().await {
             match cmd {
                 Command::Connect {
@@ -99,7 +119,7 @@ impl ChatServer {
                     res_tx,
                 } => {
                     if let Err(e) = self
-                        .join_conversation(user_id, conn_id, conversation_id)
+                        .join_conversation(user_id, conn_id, conversation_id, false)
                         .await
                     {
                         log::error!(
@@ -166,6 +186,11 @@ impl ChatServer {
             .hset::<&str, &str, &str, ()>(&format!("user:{user_id}"), "status", "online")
             .await?;
 
+        // add user id to online set
+        redis_conn
+            .sadd::<&str, &str, ()>("online_users", &user_id.to_string())
+            .await?;
+
         // initialize user's session
         redis_conn
             .hset::<&str, &str, &str, ()>(
@@ -199,6 +224,11 @@ impl ChatServer {
             .hdel::<&str, &str, ()>(&format!("user:{user_id}:sessions"), &conn_id.to_string())
             .await?;
 
+        // remove the current user from online set
+        redis_conn
+            .srem::<&str, &str, ()>("online_users", &user_id.to_string())
+            .await?;
+
         // set user's status to offline if all sessions are removed
         let session_count = redis_conn
             .hlen::<&str, i64>(&format!("user:{user_id}:sessions"))
@@ -222,6 +252,7 @@ impl ChatServer {
         user_id: UserId,
         conn_id: ConnId,
         conversation_id: ConversationId,
+        is_public_room: bool,
     ) -> Result<(), Box<dyn std::error::Error>> {
         let mut redis_conn = self.redis_pool.get().await?;
         // ensure user in database conversation
@@ -230,11 +261,17 @@ impl ChatServer {
             .check_user_in_conversation(conversation_id, user_id)
             .await?;
 
-        // add user to database conversation if they are not in it
         if existed.is_none() {
-            self.conversation_repo
-                .insert_conversation_user(conversation_id, user_id)
-                .await?;
+            if is_public_room {
+                // add user to database conversation if they are not in it
+                self.conversation_repo
+                    .insert_conversation_user(conversation_id, user_id)
+                    .await?;
+            } else {
+                return Err(Box::new(ChatError::JoinError(
+                    "User is not allowed to join".to_string(),
+                )));
+            }
         }
 
         // join user to redis's room
@@ -649,10 +686,12 @@ impl ChatServer {
         let message_repo = self.message_repo.clone();
         let conversation_repo = self.conversation_repo.clone();
         let content_clone = content.to_owned();
+        let mut notification_client = self.notification_service_client.clone();
 
         tokio::spawn(async move {
+            // get inactive users
             let inactive_users =
-                Self::get_not_active_users(redis_pool, conversation_repo, conversation_id)
+                Self::get_not_active_users(redis_pool.clone(), conversation_repo, conversation_id)
                     .await
                     .unwrap_or_default();
 
@@ -664,18 +703,72 @@ impl ChatServer {
                 false
             };
 
-            // !TODO: send notificaiton to inactive users
+            // send push notificaiton to inactive users
+            let title = format!("New message from {}", sender_id);
+            for user_id in inactive_users {
+                // get user device tokens
+                // !TODO: cache
+                match notification_client
+                    .get_user_device_token(user_id.clone())
+                    .await
+                {
+                    Ok(result) => {
+                        let recipents = result.into_inner().device_token;
+                        let _ = notification_client
+                            .send_push_notification(PushMessage {
+                                recipient: recipents,
+                                r#type: PushMessageType::Token,
+                                template_id: None,
+                                template_props: None,
+                                title: title.clone(),
+                                content: Some(content_clone.clone()),
+                                notification_type: NotificationType::Chat,
+                            })
+                            .await;
+                    }
+                    Err(e) => {
+                        log::error!(
+                            "Cannot get device tokens of user {} - error: {}",
+                            user_id.clone(),
+                            e
+                        );
+                    }
+                };
+            }
 
-            let _ = message_repo
+            // save message and status to database
+            let message_id = message_repo
                 .insert_message(
                     conversation_id,
                     sender_id,
                     Some(content_clone),
-                    "message".to_string(),
+                    MessageType::Message,
                     sent_at,
                     is_read,
                 )
                 .await;
+
+            if message_id.is_ok() {
+                // cache latest message
+                let redis_conn = redis_pool.get().await;
+                match redis_conn {
+                    Ok(mut conn) => {
+                        let _ = conn
+                            .hset::<&str, &str, i64, ()>(
+                                "pending_updates",
+                                &conversation_id.to_string(),
+                                message_id.unwrap(),
+                            )
+                            .await
+                            .map_err(|e| {
+                                log::error!("Cache latest message error: {e}");
+                            });
+                    }
+                    Err(e) => {
+                        log::error!("Get redis connection error: {e}");
+                    }
+                }
+            }
         });
     }
 
@@ -723,5 +816,63 @@ impl ChatServer {
                 "Invalid message type content".to_string(),
             )),
         }
+    }
+
+    async fn start_latest_message_cache_interval(
+        conversation_repo: Arc<ConversationRepo>,
+        redis_pool: Arc<Pool>,
+    ) {
+        let mut interval = interval(INTERVAL);
+
+        loop {
+            interval.tick().await;
+
+            let redis_conn_result = redis_pool.get().await;
+
+            match redis_conn_result {
+                Ok(mut redis_conn) => {
+                    if let Err(err) =
+                        Self::process_updates(&conversation_repo, &mut redis_conn).await
+                    {
+                        log::error!("Error processing latest message updates: {:?}", err);
+                    }
+                }
+                Err(e) => {
+                    log::error!(
+                        "Redis connection error while caching latest message: {:?}",
+                        e
+                    );
+                }
+            }
+        }
+    }
+
+    async fn process_updates(
+        conversation_repo: &Arc<ConversationRepo>,
+        redis_conn: &mut deadpool_redis::Connection,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let map: HashMap<String, i64> = redis_conn.hgetall("pending_updates").await?;
+
+        if map.is_empty() {
+            sleep(Duration::from_secs(60)).await;
+            return Ok(());
+        }
+
+        redis_conn.del::<_, ()>("pending_updates").await?;
+
+        for (conv_id_str, message_id) in map {
+            match conv_id_str.parse::<i32>() {
+                Ok(conversation_id) => {
+                    conversation_repo
+                        .update_latest_message(conversation_id, message_id)
+                        .await?
+                }
+                Err(e) => {
+                    log::error!("Failed to parse conversation id '{conv_id_str}': {e}");
+                }
+            }
+        }
+
+        Ok(())
     }
 }
